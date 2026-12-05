@@ -315,7 +315,7 @@ class AtomUart
 
       if (GetLastValidAgeMs() > param_.offline_timeout_ms)
       {
-        HandleOfflineTimeout(LibXR::Timebase::GetMilliseconds().ToMillisecond());
+        HandleOfflineTimeout(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
       }
     }
   }
