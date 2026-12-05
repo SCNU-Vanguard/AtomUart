@@ -24,6 +24,18 @@ depends: []
 #include "transform.hpp"
 #include "uart.hpp"
 
+struct AtomUartParam
+{
+  uint32_t baudrate = 2000000U;
+  LibXR::Quaternion<float> rotation = {1.0f, 0.0f, 0.0f, 0.0f};
+  uint32_t offline_timeout_ms = 50U;
+  const char* quat_topic_name = "big_yaw_quat";
+  const char* euler_topic_name = "big_yaw_euler";
+  const char* gyro_topic_name = "big_yaw_gyro";
+  uint32_t task_stack_depth = 2048U;
+  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+};
+
 /**
  * @brief AtomF3 高速 UART IMU 接收与解卷绕模块。
  *        High-speed AtomF3 UART IMU receiver and continuous yaw unwrapper.
@@ -35,17 +47,7 @@ class AtomUart
   static constexpr size_t PACKET_BYTES = 64U;
   static constexpr size_t STREAM_BUF_BYTES = 512U;
 
-  struct Param
-  {
-    uint32_t baudrate = 2000000U;
-    LibXR::Quaternion<float> rotation = {1.0f, 0.0f, 0.0f, 0.0f};
-    uint32_t offline_timeout_ms = 50U;
-    const char* quat_topic_name = "big_yaw_quat";
-    const char* euler_topic_name = "big_yaw_euler";
-    const char* gyro_topic_name = "big_yaw_gyro";
-    uint32_t task_stack_depth = 2048U;
-    LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
-  };
+  using Param = AtomUartParam;
 
   LIBXR_PACKED_BEGIN
   struct LIBXR_PACKED RawPacket
@@ -101,7 +103,7 @@ class AtomUart
     {
       return UINT32_MAX;
     }
-    return LibXR::Timebase::GetMilliseconds().ToMillisecond() -
+    return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) -
            last_valid_ms_.load(std::memory_order_acquire);
   }
 
@@ -158,7 +160,8 @@ class AtomUart
     {
       unwrap_init_ = false;
       has_sensor_time_ = false;
-      topic_gyro_.Publish(Eigen::Matrix<float, 3, 1>::Zero());
+      Eigen::Matrix<float, 3, 1> zero_gyro = Eigen::Matrix<float, 3, 1>::Zero();
+      topic_gyro_.Publish(zero_gyro);
     }
     (void)now_ms;
   }
@@ -222,8 +225,10 @@ class AtomUart
     topic_euler_.Publish(euler_out, now_us);
     topic_gyro_.Publish(gyro_aligned, now_us);
 
+    const uint32_t now_ms =
+        static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
     rx_packet_cnt_.fetch_add(1U, std::memory_order_relaxed);
-    last_valid_ms_.store(now_us.ToMillisecond(), std::memory_order_release);
+    last_valid_ms_.store(now_ms, std::memory_order_release);
     has_valid_rx_.store(true, std::memory_order_release);
     online_.store(true, std::memory_order_release);
   }
@@ -279,7 +284,7 @@ class AtomUart
         if ((wait_err != LibXR::ErrorCode::OK) ||
             (GetLastValidAgeMs() > param_.offline_timeout_ms))
         {
-          HandleOfflineTimeout(LibXR::Timebase::GetMilliseconds().ToMillisecond());
+          HandleOfflineTimeout(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
         }
         continue;
       }
