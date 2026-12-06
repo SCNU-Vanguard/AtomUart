@@ -13,6 +13,7 @@ depends: []
 #include <cstring>
 #include <utility>
 
+#include "crc.hpp"
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_type.hpp"
@@ -24,65 +25,100 @@ depends: []
 #include "transform.hpp"
 #include "uart.hpp"
 
+/**
+ * @brief AtomF3 UART IMU 接收参数配置。
+ *        AtomF3 UART IMU receiver configuration parameters.
+ */
 struct AtomUartParam
 {
-  uint32_t baudrate = 2000000U;
-  LibXR::Quaternion<float> rotation = {1.0f, 0.0f, 0.0f, 0.0f};
-  uint32_t offline_timeout_ms = 50U;
-  const char* quat_topic_name = "big_yaw_quat";
-  const char* euler_topic_name = "big_yaw_euler";
-  const char* gyro_topic_name = "big_yaw_gyro";
-  uint32_t task_stack_depth = 2048U;
-  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+  uint32_t baudrate = 2000000U;  ///< 串口波特率（bps） UART baudrate (bps)
+  LibXR::Quaternion<float> rotation = {
+      1.0f, 0.0f, 0.0f, 0.0f};  ///< 安装旋转四元数（对齐车体前左上 FLU 坐标系）
+                                ///< Mounting quaternion aligning to the vehicle FLU frame
+  uint32_t offline_timeout_ms =
+      50U;  ///< 离线超时阈值（ms） Offline timeout threshold (ms)
+  const char* quat_topic_name =
+      "big_yaw_quat";  ///< 四元数发布 Topic 名称 Quaternion topic name
+  const char* euler_topic_name =
+      "big_yaw_euler";  ///< 解卷绕欧拉角发布 Topic 名称 Unwrapped Euler-angle topic name
+  const char* gyro_topic_name =
+      "big_yaw_gyro";  ///< 角速度发布 Topic 名称 Angular-velocity topic name
+  uint32_t task_stack_depth = 2048U;  ///< 接收线程栈大小（words/bytes 依平台而定）
+                                      ///< RX thread stack depth (words/bytes by platform)
+  LibXR::Thread::Priority thread_priority =
+      LibXR::Thread::Priority::HIGH;  ///< 接收线程优先级 RX thread priority
 };
 
 /**
- * @brief AtomF3 高速 UART IMU 接收与解卷绕模块。
- *        High-speed AtomF3 UART IMU receiver and continuous yaw unwrapper.
+ * @brief AtomF3 高速 UART IMU 接收与解卷绕模块：解析 64 字节定长报文，
+ *        执行 CRC8 校验、滑窗重同步及连续偏航角解卷绕。
+ *        High-speed AtomF3 UART IMU receiver and continuous yaw unwrapper that
+ *        parses 64-byte fixed packets with CRC8 verification, sliding-window
+ *        resynchronization, and continuous yaw unwrapping.
  */
 class AtomUart
 {
  public:
-  static constexpr uint8_t PACKET_PREFIX = 0xA5U;
-  static constexpr size_t PACKET_BYTES = 64U;
-  static constexpr size_t STREAM_BUF_BYTES = 512U;
+  static constexpr uint8_t PACKET_PREFIX =
+      0xA5U;  ///< 帧头前导字节（0xA5） Packet sync prefix byte (0xA5)
+  static constexpr size_t PACKET_BYTES =
+      64U;  ///< 定长包总字节数（64 B） Fixed packet size in bytes (64 B)
+  static constexpr size_t STREAM_BUF_BYTES =
+      512U;  ///< 滑窗流缓冲字节数（512 B） Sliding stream buffer bytes (512 B)
 
-  using Param = AtomUartParam;
+  using Param = AtomUartParam;  ///< 参数配置结构体别名 Parameter struct alias
 
   LIBXR_PACKED_BEGIN
+  /**
+   * @brief AtomF3 64 字节 UART 原始二进制报文。
+   *        AtomF3 64-byte raw binary UART packet.
+   */
   struct LIBXR_PACKED RawPacket
   {
-    uint8_t prefix;
-    uint64_t time : 40;
-    uint64_t sync : 40;
-    float q0;
-    float q1;
-    float q2;
-    float q3;
-    float gx;
-    float gy;
-    float gz;
-    float ax;
-    float ay;
-    float az;
-    float rol;
-    float pit;
-    float yaw;
-    uint8_t crc8;
+    uint8_t prefix;      ///< 帧头前导字节（固定 0xA5） Sync prefix byte (fixed 0xA5)
+    uint64_t time : 40;  ///< 传感器时间戳（40 位无符号整数） Sensor timestamp (40-bit)
+    uint64_t sync : 40;  ///< 同步计数或同步字段（40 位无符号整数） Sync field (40-bit)
+    float q0;            ///< 四元数标量分量 w Quaternion scalar component w
+    float q1;            ///< 四元数虚部 x 分量 Quaternion imaginary component x
+    float q2;            ///< 四元数虚部 y 分量 Quaternion imaginary component y
+    float q3;            ///< 四元数虚部 z 分量 Quaternion imaginary component z
+    float gx;            ///< X 轴角速度原始值 Raw X-axis angular velocity
+    float gy;            ///< Y 轴角速度原始值 Raw Y-axis angular velocity
+    float gz;            ///< Z 轴角速度原始值 Raw Z-axis angular velocity
+    float ax;            ///< X 轴加速度原始值 Raw X-axis acceleration
+    float ay;            ///< Y 轴加速度原始值 Raw Y-axis acceleration
+    float az;            ///< Z 轴加速度原始值 Raw Z-axis acceleration
+    float rol;           ///< 原始横滚角 Raw roll angle
+    float pit;           ///< 原始俯仰角 Raw pitch angle
+    float yaw;           ///< 原始偏航角 Raw yaw angle
+    uint8_t crc8;        ///< CRC8 校验字节（INIT=0xFF，多项式 0x8C）
+                         ///< CRC8 checksum byte (INIT=0xFF, poly 0x8C)
   };
   LIBXR_PACKED_END
   static_assert(sizeof(RawPacket) == PACKET_BYTES);
 
+  /**
+   * @brief 构造 AtomUart 模块，配置串口参数、注册诊断命令并启动滑窗接收线程。
+   *        Construct AtomUart, configure UART parameters, register the diagnostic
+   *        command, and start the sliding-window RX parser thread.
+   *
+   * @param uart 绑定的串口外设引用。
+   *             Bound UART peripheral reference.
+   * @param ramfs RamFS 实例（用于注册 `atom_uart` 诊断命令）。
+   *              RamFS instance for registering the `atom_uart` diagnostic command.
+   * @param param 串口、安装旋转与 Topic 配置参数。
+   *              UART, mounting rotation, and Topic configuration parameters.
+   */
   AtomUart(LibXR::UART& uart, LibXR::RamFS& ramfs, const Param& param = {})
       : uart_(std::addressof(uart)),
         param_(param),
         rotation_(param.rotation),
-        topic_quat_(LibXR::Topic::CreateTopic<LibXR::Quaternion<float>>(
-            param.quat_topic_name)),
-        topic_euler_(LibXR::Topic::CreateTopic<LibXR::EulerAngle<float>>(
-            param.euler_topic_name)),
-        topic_gyro_(LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(
-            param.gyro_topic_name)),
+        topic_quat_(
+            LibXR::Topic::CreateTopic<LibXR::Quaternion<float>>(param.quat_topic_name)),
+        topic_euler_(
+            LibXR::Topic::CreateTopic<LibXR::EulerAngle<float>>(param.euler_topic_name)),
+        topic_gyro_(
+            LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(param.gyro_topic_name)),
         cmd_file_(LibXR::RamFS::CreateFile("atom_uart", CommandFunc, this))
   {
     ASSERT(uart_->read_port_ != nullptr);
@@ -90,13 +126,34 @@ class AtomUart
     ASSERT(uart_->SetConfig({param_.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1}) ==
            LibXR::ErrorCode::OK);
 
+    // 预热 LibXR CRC8 表（INIT=0xFF, 多项式 0x8C）
+    static_cast<void>(LibXR::CRC8::Calculate(nullptr, 0U));
+
     ramfs.Add(cmd_file_);
     rx_thread_.Create<AtomUart*>(this, RxThread, "atom_uart", param_.task_stack_depth,
                                  param_.thread_priority);
   }
 
+  AtomUart(const AtomUart&) = delete;
+  AtomUart& operator=(const AtomUart&) = delete;
+
+  /**
+   * @brief 查询最近一次有效数据包是否在超时窗口内。
+   *        Check whether the latest valid packet is within the offline timeout window.
+   *
+   * @return `true` 表示数据流在线，`false` 表示离线。
+   *         `true` if the IMU stream is online, `false` otherwise.
+   */
   bool IsOnline() const { return online_.load(std::memory_order_acquire); }
 
+  /**
+   * @brief 获取距离最近一次有效包的毫秒数；从未收到有效包时返回 `UINT32_MAX`。
+   *        Get the age in milliseconds since the last valid packet; returns `UINT32_MAX`
+   *        if no valid packet has been received.
+   *
+   * @return 距离最近有效包的毫秒数，或 `UINT32_MAX`。
+   *         Elapsed milliseconds since the last valid packet, or `UINT32_MAX`.
+   */
   uint32_t GetLastValidAgeMs() const
   {
     if (!has_valid_rx_.load(std::memory_order_acquire))
@@ -107,41 +164,22 @@ class AtomUart
            last_valid_ms_.load(std::memory_order_acquire);
   }
 
+  /**
+   * @brief 监控周期空钩子，保留以适配统一模块接口。
+   *        Empty periodic monitor hook kept for uniform module interface compatibility.
+   */
   void OnMonitor() {}
 
  private:
-  static uint8_t CalculateCrc8(const uint8_t* buf, size_t len, uint8_t crc)
-  {
-    static constexpr uint8_t CRC8_TAB[256] = {
-        0x00, 0x5e, 0xbc, 0xe2, 0x61, 0x3f, 0xdd, 0x83, 0xc2, 0x9c, 0x7e, 0x20,
-        0xa3, 0xfd, 0x1f, 0x41, 0x9d, 0xc3, 0x21, 0x7f, 0xfc, 0xa2, 0x40, 0x1e,
-        0x5f, 0x01, 0xe3, 0xbd, 0x3e, 0x60, 0x82, 0xdc, 0x23, 0x7d, 0x9f, 0xc1,
-        0x42, 0x1c, 0xfe, 0xa0, 0xe1, 0xbf, 0x5d, 0x03, 0x80, 0xde, 0x3c, 0x62,
-        0xbe, 0xe0, 0x02, 0x5c, 0xdf, 0x81, 0x63, 0x3d, 0x7c, 0x22, 0xc0, 0x9e,
-        0x1d, 0x43, 0xa1, 0xff, 0x46, 0x18, 0xfa, 0xa4, 0x27, 0x79, 0x9b, 0xc5,
-        0x84, 0xda, 0x38, 0x66, 0xe5, 0xbb, 0x59, 0x07, 0xdb, 0x85, 0x67, 0x39,
-        0xba, 0xe4, 0x06, 0x58, 0x19, 0x47, 0xa5, 0xfb, 0x78, 0x26, 0xc4, 0x9a,
-        0x65, 0x3b, 0xd9, 0x87, 0x04, 0x5a, 0xb8, 0xe6, 0xa7, 0xf9, 0x1b, 0x45,
-        0xc6, 0x98, 0x7a, 0x24, 0xf8, 0xa6, 0x44, 0x1a, 0x99, 0xc7, 0x25, 0x7b,
-        0x3a, 0x64, 0x86, 0xd8, 0x5b, 0x05, 0xe7, 0xb9, 0x8c, 0xd2, 0x30, 0x6e,
-        0xed, 0xb3, 0x51, 0x0f, 0x4e, 0x10, 0xf2, 0xac, 0x2f, 0x71, 0x93, 0xcd,
-        0x11, 0x4f, 0xad, 0xf3, 0x70, 0x2e, 0xcc, 0x92, 0xd3, 0x8d, 0x6f, 0x31,
-        0xb2, 0xec, 0x0e, 0x50, 0xaf, 0xf1, 0x13, 0x4d, 0xce, 0x90, 0x72, 0x2c,
-        0x6d, 0x33, 0xd1, 0x8f, 0x0c, 0x52, 0xb0, 0xee, 0x32, 0x6c, 0x8e, 0xd0,
-        0x53, 0x0d, 0xef, 0xb1, 0xf0, 0xae, 0x4c, 0x12, 0x91, 0xcf, 0x2d, 0x73,
-        0xca, 0x94, 0x76, 0x28, 0xab, 0xf5, 0x17, 0x49, 0x08, 0x56, 0xb4, 0xea,
-        0x69, 0x37, 0xd5, 0x8b, 0x57, 0x09, 0xeb, 0xb5, 0x36, 0x68, 0x8a, 0xd4,
-        0x95, 0xcb, 0x29, 0x77, 0xf4, 0xaa, 0x48, 0x16, 0xe9, 0xb7, 0x55, 0x0b,
-        0x88, 0xd6, 0x34, 0x6a, 0x2b, 0x75, 0x97, 0xc9, 0x4a, 0x14, 0xf6, 0xa8,
-        0x74, 0x2a, 0xc8, 0x96, 0x15, 0x4b, 0xa9, 0xf7, 0xb6, 0xe8, 0x0a, 0x54,
-        0xd7, 0x89, 0x6b, 0x35};
-    while (len-- > 0U)
-    {
-      crc = CRC8_TAB[(crc ^ *buf++) & 0xFFU];
-    }
-    return crc;
-  }
-
+  /**
+   * @brief 检查原始报文中所有浮点字段是否均为有限值（非 NaN/Inf）。
+   *        Check whether all floating-point fields in a raw packet are finite.
+   *
+   * @param pkt 待检查的原始报文。
+   *            Raw packet to validate.
+   * @return `true` 表示所有四元数、角速度、加速度及欧拉角字段均有限。
+   *         `true` if all quaternion, gyro, accel, and Euler fields are finite.
+   */
   static bool IsFinitePacket(const RawPacket& pkt)
   {
     return std::isfinite(pkt.q0) && std::isfinite(pkt.q1) && std::isfinite(pkt.q2) &&
@@ -151,9 +189,21 @@ class AtomUart
            std::isfinite(pkt.yaw);
   }
 
+  /**
+   * @brief 接收线程入口静态跳板，转发调用实例成员 `RunRxLoop()`。
+   *        Static receive-thread entry trampoline that forwards to `RunRxLoop()`.
+   *
+   * @param self `AtomUart` 实例指针。
+   *             Pointer to the `AtomUart` instance.
+   */
   static void RxThread(AtomUart* self) { self->RunRxLoop(); }
 
-  void HandleOfflineTimeout(uint32_t now_ms)
+  /**
+   * @brief 处理接收超时离线事件：若此前在线，则复位解卷绕与时间戳状态并发布零角速度。
+   *        Handle receive timeout: if previously online, reset unwrapping and sensor-time
+   *        state and publish a zero angular-velocity vector.
+   */
+  void HandleOfflineTimeout()
   {
     const bool was_online = online_.exchange(false, std::memory_order_acq_rel);
     if (was_online)
@@ -163,9 +213,18 @@ class AtomUart
       Eigen::Matrix<float, 3, 1> zero_gyro = Eigen::Matrix<float, 3, 1>::Zero();
       topic_gyro_.Publish(zero_gyro);
     }
-    (void)now_ms;
   }
 
+  /**
+   * @brief 校验、坐标系对齐、连续偏航解卷绕并发布单帧有效 IMU 报文。
+   *        Validate, frame-align, continuously unwrap yaw, and publish one valid IMU
+   * packet.
+   *
+   * @param pkt 通过帧头与 CRC8 校验的原始报文。
+   *            Raw packet that passed prefix and CRC8 checks.
+   * @param now_us 本次接收处理的主机微秒时间戳。
+   *               Host microsecond timestamp for this reception.
+   */
   void ProcessPacket(const RawPacket& pkt, LibXR::MicrosecondTimestamp now_us)
   {
     if (!IsFinitePacket(pkt))
@@ -213,8 +272,8 @@ class AtomUart
     }
     else
     {
-      const float dyaw =
-          std::remainderf(wrapped_yaw - last_wrapped_yaw_, static_cast<float>(LibXR::TWO_PI));
+      const float dyaw = std::remainderf(wrapped_yaw - last_wrapped_yaw_,
+                                         static_cast<float>(LibXR::TWO_PI));
       yaw_total_ += dyaw;
       last_wrapped_yaw_ = wrapped_yaw;
     }
@@ -233,6 +292,14 @@ class AtomUart
     online_.store(true, std::memory_order_release);
   }
 
+  /**
+   * @brief 在流缓冲区中按字节滑动搜索有效帧头与 CRC8，解析并消费完整报文。
+   *        Slide through the stream buffer to match sync prefixes and CRC8, parse valid
+   *        packets, and compact remaining bytes.
+   *
+   * @param now_us 本批流处理的主机微秒时间戳。
+   *               Host microsecond timestamp for this stream batch.
+   */
   void DrainStream(LibXR::MicrosecondTimestamp now_us)
   {
     size_t idx = 0U;
@@ -245,8 +312,7 @@ class AtomUart
         continue;
       }
 
-      if (CalculateCrc8(&stream_buf_[idx], PACKET_BYTES - 1U, 0xFFU) !=
-          stream_buf_[idx + PACKET_BYTES - 1U])
+      if (!LibXR::CRC8::Verify(&stream_buf_[idx], PACKET_BYTES))
       {
         ++idx;
         crc_err_cnt_.fetch_add(1U, std::memory_order_relaxed);
@@ -270,6 +336,12 @@ class AtomUart
     }
   }
 
+  /**
+   * @brief
+   * 串口接收线程主循环：等待串口数据或超时、批量读入流缓冲并触发滑窗解析与离线检测。 Main
+   * RX thread loop: waits for UART data or timeout, reads chunks into the stream buffer,
+   * drains valid packets, and checks offline timeouts.
+   */
   void RunRxLoop()
   {
     LibXR::ReadOperation wait_op(rx_sem_, param_.offline_timeout_ms);
@@ -284,7 +356,7 @@ class AtomUart
         if ((wait_err != LibXR::ErrorCode::OK) ||
             (GetLastValidAgeMs() > param_.offline_timeout_ms))
         {
-          HandleOfflineTimeout(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
+          HandleOfflineTimeout();
         }
         continue;
       }
@@ -315,19 +387,33 @@ class AtomUart
 
       if (GetLastValidAgeMs() > param_.offline_timeout_ms)
       {
-        HandleOfflineTimeout(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()));
+        HandleOfflineTimeout();
       }
     }
   }
 
+  /**
+   * @brief RamFS `atom_uart` 诊断命令回调，打印在线状态、包龄与各类错误计数。
+   *        RamFS `atom_uart` diagnostic command callback printing online status, packet
+   *        age, and error counters.
+   *
+   * @param self `AtomUart` 实例指针。
+   *             Pointer to the `AtomUart` instance.
+   * @param argc 参数个数（未使用）。
+   *             Argument count (unused).
+   * @param argv 参数列表（未使用）。
+   *             Argument vector (unused).
+   * @return 恒返回 `0`。
+   *         Always returns `0`.
+   */
   static int CommandFunc(AtomUart* self, int argc, char** argv)
   {
     UNUSED(argc);
     UNUSED(argv);
-    LibXR::STDIO::Printf<"online=%d age_ms=%lu rx=%lu crc_err=%lu bad_val=%lu "
-                         "bad_ts=%lu resync=%lu\r\n">(
-        self->IsOnline() ? 1 : 0,
-        static_cast<unsigned long>(self->GetLastValidAgeMs()),
+    LibXR::STDIO::Printf<
+        "online=%d age_ms=%lu rx=%lu crc_err=%lu bad_val=%lu "
+        "bad_ts=%lu resync=%lu\r\n">(
+        self->IsOnline() ? 1 : 0, static_cast<unsigned long>(self->GetLastValidAgeMs()),
         static_cast<unsigned long>(self->rx_packet_cnt_.load()),
         static_cast<unsigned long>(self->crc_err_cnt_.load()),
         static_cast<unsigned long>(self->bad_value_cnt_.load()),
@@ -336,31 +422,44 @@ class AtomUart
     return 0;
   }
 
-  LibXR::UART* uart_;
-  Param param_;
-  LibXR::Quaternion<float> rotation_;
+  LibXR::UART* uart_;  ///< 绑定的串口外设指针 Bound UART peripheral pointer
+  Param param_;        ///< 接收器配置参数副本 Copy of receiver parameters
+  LibXR::Quaternion<float> rotation_;  ///< 安装旋转四元数 Mounting alignment quaternion
 
-  LibXR::Topic topic_quat_;
-  LibXR::Topic topic_euler_;
-  LibXR::Topic topic_gyro_;
-  LibXR::RamFS::File cmd_file_;
-  LibXR::Semaphore rx_sem_;
-  LibXR::Thread rx_thread_;
+  LibXR::Topic topic_quat_;      ///< 对齐后的四元数发布 Topic Aligned quaternion Topic
+  LibXR::Topic topic_euler_;     ///< 解卷绕欧拉角发布 Topic Unwrapped Euler-angle Topic
+  LibXR::Topic topic_gyro_;      ///< 对齐后的角速度发布 Topic Aligned gyro Topic
+  LibXR::RamFS::File cmd_file_;  ///< RamFS 诊断命令文件对象 RamFS diagnostic command file
+  LibXR::Semaphore rx_sem_;      ///< 串口等待读阻塞信号量 UART blocking read semaphore
+  LibXR::Thread rx_thread_;      ///< 串口接收与解析线程 UART RX and parsing thread
 
-  uint8_t stream_buf_[STREAM_BUF_BYTES]{};
-  size_t stream_len_ = 0U;
-  bool unwrap_init_ = false;
-  float last_wrapped_yaw_ = 0.0f;
-  float yaw_total_ = 0.0f;
-  bool has_sensor_time_ = false;
-  uint64_t last_sensor_time_ = 0ULL;
+  uint8_t stream_buf_[STREAM_BUF_BYTES]{};  ///< 滑窗流接收缓冲区 Sliding-window RX stream
+                                            ///< buffer
+  size_t stream_len_ = 0U;  ///< 当前缓冲区有效字节数 Current valid bytes in stream buffer
+  bool unwrap_init_ =
+      false;  ///< 连续偏航解卷绕是否已初始化 Whether yaw unwrapping is initialized
+  float last_wrapped_yaw_ =
+      0.0f;  ///< 上一帧包裹偏航角（rad） Previous wrapped yaw angle (rad)
+  float yaw_total_ =
+      0.0f;  ///< 连续累计偏航角（rad） Continuous unwrapped yaw angle (rad)
+  bool has_sensor_time_ =
+      false;  ///< 是否已收到首个传感器时间戳 Whether a sensor timestamp has been seen
+  uint64_t last_sensor_time_ =
+      0ULL;  ///< 上一有效帧 40 位传感器时间戳 Last valid 40-bit sensor timestamp
 
-  std::atomic<bool> online_{false};
-  std::atomic<bool> has_valid_rx_{false};
-  std::atomic<uint32_t> last_valid_ms_{0U};
-  std::atomic<uint32_t> rx_packet_cnt_{0U};
-  std::atomic<uint32_t> crc_err_cnt_{0U};
-  std::atomic<uint32_t> bad_value_cnt_{0U};
-  std::atomic<uint32_t> bad_time_cnt_{0U};
-  std::atomic<uint32_t> resync_cnt_{0U};
+  std::atomic<bool> online_{
+      false};  ///< IMU 当前是否在线 Whether IMU stream is currently online
+  std::atomic<bool> has_valid_rx_{
+      false};  ///< 是否至少收到过一帧有效包 Whether any valid packet was received
+  std::atomic<uint32_t> last_valid_ms_{
+      0U};  ///< 最近有效包的主机毫秒时间戳 Last valid packet timestamp (ms)
+  std::atomic<uint32_t> rx_packet_cnt_{0U};  ///< 累计接收有效包计数 Valid packet counter
+  std::atomic<uint32_t> crc_err_cnt_{
+      0U};  ///< CRC8 校验失败次数 CRC8 verification failure counter
+  std::atomic<uint32_t> bad_value_cnt_{
+      0U};  ///< 非有限值或四元数模长异常丢弃计数 Non-finite or bad-norm drop counter
+  std::atomic<uint32_t> bad_time_cnt_{
+      0U};  ///< 传感器时间戳非单调丢弃计数 Non-monotonic timestamp drop counter
+  std::atomic<uint32_t> resync_cnt_{
+      0U};  ///< 帧头失步滑窗跳过字节计数 Prefix resynchronization skip counter
 };
