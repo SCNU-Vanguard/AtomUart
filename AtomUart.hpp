@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -15,11 +16,10 @@ depends: []
 
 #include "crc.hpp"
 #include "libxr_def.hpp"
-#include "libxr_rw.hpp"
 #include "libxr_type.hpp"
+#include "make_sync.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
-#include "semaphore.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "transform.hpp"
@@ -112,6 +112,7 @@ class AtomUart
   AtomUart(LibXR::UART& uart, LibXR::RamFS& ramfs, const Param& param = {})
       : uart_(std::addressof(uart)),
         param_(param),
+        sync_read_(LibXR::MakeSync(uart_->Read)),
         rotation_(param.rotation),
         topic_quat_(
             LibXR::Topic::CreateTopic<LibXR::Quaternion<float>>(param.quat_topic_name)),
@@ -121,8 +122,8 @@ class AtomUart
             LibXR::Topic::CreateTopic<Eigen::Matrix<float, 3, 1>>(param.gyro_topic_name)),
         cmd_file_(LibXR::RamFS::CreateFile("atom_uart", CommandFunc, this))
   {
-    ASSERT(uart_->read_port_ != nullptr);
-    ASSERT(uart_->read_port_->Readable());
+    ASSERT(uart_->Read.Port() != nullptr);
+    ASSERT(uart_->Read->Readable());
     ASSERT(uart_->SetConfig({param_.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1}) ==
            LibXR::ErrorCode::OK);
 
@@ -144,7 +145,7 @@ class AtomUart
    * @return `true` 表示数据流在线，`false` 表示离线。
    *         `true` if the IMU stream is online, `false` otherwise.
    */
-  bool IsOnline() const { return online_.load(std::memory_order_acquire); }
+  bool IsOnline() const { return online_.load(std::memory_order_acquire) != 0U; }
 
   /**
    * @brief 获取距离最近一次有效包的毫秒数；从未收到有效包时返回 `UINT32_MAX`。
@@ -156,7 +157,7 @@ class AtomUart
    */
   uint32_t GetLastValidAgeMs() const
   {
-    if (!has_valid_rx_.load(std::memory_order_acquire))
+    if (has_valid_rx_.load(std::memory_order_acquire) == 0U)
     {
       return UINT32_MAX;
     }
@@ -205,7 +206,7 @@ class AtomUart
    */
   void HandleOfflineTimeout()
   {
-    const bool was_online = online_.exchange(false, std::memory_order_acq_rel);
+    const bool was_online = (online_.exchange(0U, std::memory_order_acq_rel) != 0U);
     if (was_online)
     {
       unwrap_init_ = false;
@@ -288,8 +289,8 @@ class AtomUart
         static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
     rx_packet_cnt_.fetch_add(1U, std::memory_order_relaxed);
     last_valid_ms_.store(now_ms, std::memory_order_release);
-    has_valid_rx_.store(true, std::memory_order_release);
-    online_.store(true, std::memory_order_release);
+    has_valid_rx_.store(1U, std::memory_order_release);
+    online_.store(1U, std::memory_order_release);
   }
 
   /**
@@ -342,26 +343,31 @@ class AtomUart
    * RX thread loop: waits for UART data or timeout, reads chunks into the stream buffer,
    * drains valid packets, and checks offline timeouts.
    */
+  LibXR::ErrorCode ReadUart(LibXR::RawData data, uint32_t timeout_ms)
+  {
+    return timeout_ms == UINT32_MAX
+               ? sync_read_(data)
+               : sync_read_.WithTimeout(std::chrono::milliseconds{timeout_ms}, data);
+  }
+
   void RunRxLoop()
   {
-    LibXR::ReadOperation wait_op(rx_sem_, param_.offline_timeout_ms);
-    LibXR::ReadOperation read_op;
-
     while (true)
     {
-      const size_t avail = uart_->read_port_->Size();
+      size_t avail = uart_->Read->Size();
       if (avail == 0U)
       {
-        const auto wait_err = uart_->Read({nullptr, 0U}, wait_op);
+        const auto wait_err = ReadUart({nullptr, 0U}, param_.offline_timeout_ms);
         if ((wait_err != LibXR::ErrorCode::OK) ||
-            (GetLastValidAgeMs() > param_.offline_timeout_ms))
+            (param_.offline_timeout_ms != UINT32_MAX &&
+             GetLastValidAgeMs() > param_.offline_timeout_ms))
         {
           HandleOfflineTimeout();
         }
         continue;
       }
 
-      while (uart_->read_port_->Size() > 0U)
+      while (avail > 0U)
       {
         if (stream_len_ >= STREAM_BUF_BYTES)
         {
@@ -371,21 +377,24 @@ class AtomUart
           stream_len_ = PACKET_BYTES - 1U;
         }
         const size_t space = STREAM_BUF_BYTES - stream_len_;
-        const size_t to_read = LibXR::min(uart_->read_port_->Size(), space);
+        const size_t to_read = LibXR::min(avail, space);
         if (to_read == 0U)
         {
           break;
         }
-        if (uart_->Read(LibXR::RawData{&stream_buf_[stream_len_], to_read}, read_op) !=
+        if (sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                   LibXR::RawData{&stream_buf_[stream_len_], to_read}) !=
             LibXR::ErrorCode::OK)
         {
           break;
         }
         stream_len_ += to_read;
         DrainStream(LibXR::Timebase::GetMicroseconds());
+        avail = uart_->Read->Size();
       }
 
-      if (GetLastValidAgeMs() > param_.offline_timeout_ms)
+      if (param_.offline_timeout_ms != UINT32_MAX &&
+          GetLastValidAgeMs() > param_.offline_timeout_ms)
       {
         HandleOfflineTimeout();
       }
@@ -411,26 +420,27 @@ class AtomUart
     UNUSED(argc);
     UNUSED(argv);
     LibXR::STDIO::Printf<
-        "online=%d age_ms=%lu rx=%lu crc_err=%lu bad_val=%lu "
-        "bad_ts=%lu resync=%lu\r\n">(
-        self->IsOnline() ? 1 : 0, static_cast<unsigned long>(self->GetLastValidAgeMs()),
-        static_cast<unsigned long>(self->rx_packet_cnt_.load()),
-        static_cast<unsigned long>(self->crc_err_cnt_.load()),
-        static_cast<unsigned long>(self->bad_value_cnt_.load()),
-        static_cast<unsigned long>(self->bad_time_cnt_.load()),
-        static_cast<unsigned long>(self->resync_cnt_.load()));
+        "online=%d age_ms=%u rx=%u crc_err=%u bad_val=%u "
+        "bad_ts=%u resync=%u\r\n">(
+        self->IsOnline() ? 1 : 0, static_cast<unsigned int>(self->GetLastValidAgeMs()),
+        static_cast<unsigned int>(self->rx_packet_cnt_.load()),
+        static_cast<unsigned int>(self->crc_err_cnt_.load()),
+        static_cast<unsigned int>(self->bad_value_cnt_.load()),
+        static_cast<unsigned int>(self->bad_time_cnt_.load()),
+        static_cast<unsigned int>(self->resync_cnt_.load()));
     return 0;
   }
 
   LibXR::UART* uart_;  ///< 绑定的串口外设指针 Bound UART peripheral pointer
   Param param_;        ///< 接收器配置参数副本 Copy of receiver parameters
+  LibXR::Sync<&LibXR::UART::Read>
+      sync_read_;  ///< 串口同步阻塞读取器 UART synchronous reader
   LibXR::Quaternion<float> rotation_;  ///< 安装旋转四元数 Mounting alignment quaternion
 
   LibXR::Topic topic_quat_;      ///< 对齐后的四元数发布 Topic Aligned quaternion Topic
   LibXR::Topic topic_euler_;     ///< 解卷绕欧拉角发布 Topic Unwrapped Euler-angle Topic
   LibXR::Topic topic_gyro_;      ///< 对齐后的角速度发布 Topic Aligned gyro Topic
   LibXR::RamFS::File cmd_file_;  ///< RamFS 诊断命令文件对象 RamFS diagnostic command file
-  LibXR::Semaphore rx_sem_;      ///< 串口等待读阻塞信号量 UART blocking read semaphore
   LibXR::Thread rx_thread_;      ///< 串口接收与解析线程 UART RX and parsing thread
 
   uint8_t stream_buf_[STREAM_BUF_BYTES]{};  ///< 滑窗流接收缓冲区 Sliding-window RX stream
@@ -447,10 +457,10 @@ class AtomUart
   uint64_t last_sensor_time_ =
       0ULL;  ///< 上一有效帧 40 位传感器时间戳 Last valid 40-bit sensor timestamp
 
-  std::atomic<bool> online_{
-      false};  ///< IMU 当前是否在线 Whether IMU stream is currently online
-  std::atomic<bool> has_valid_rx_{
-      false};  ///< 是否至少收到过一帧有效包 Whether any valid packet was received
+  std::atomic<uint32_t> online_{
+      0U};  ///< IMU 当前是否在线 Whether IMU stream is currently online
+  std::atomic<uint32_t> has_valid_rx_{
+      0U};  ///< 是否至少收到过一帧有效包 Whether any valid packet was received
   std::atomic<uint32_t> last_valid_ms_{
       0U};  ///< 最近有效包的主机毫秒时间戳 Last valid packet timestamp (ms)
   std::atomic<uint32_t> rx_packet_cnt_{0U};  ///< 累计接收有效包计数 Valid packet counter
