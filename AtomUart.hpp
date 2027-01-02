@@ -10,9 +10,10 @@ depends: []
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <utility>
+#include <memory>
 
 #include "crc.hpp"
 #include "libxr_def.hpp"
@@ -20,6 +21,7 @@ depends: []
 #include "make_sync.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
+#include "stdio.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "transform.hpp"
@@ -161,8 +163,8 @@ class AtomUart
     {
       return UINT32_MAX;
     }
-    return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) -
-           last_valid_ms_.load(std::memory_order_acquire);
+    const uint32_t last_ms = last_valid_ms_.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) - last_ms;
   }
 
   /**
@@ -285,8 +287,7 @@ class AtomUart
     topic_euler_.Publish(euler_out, now_us);
     topic_gyro_.Publish(gyro_aligned, now_us);
 
-    const uint32_t now_ms =
-        static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
+    const uint32_t now_ms = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
     rx_packet_cnt_.fetch_add(1U, std::memory_order_relaxed);
     last_valid_ms_.store(now_ms, std::memory_order_release);
     has_valid_rx_.store(1U, std::memory_order_release);
